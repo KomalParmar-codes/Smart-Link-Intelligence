@@ -10,7 +10,7 @@ function exportToExcel() {
     const params = new URLSearchParams(window.location.search);
     const exportParams = new URLSearchParams();
 
-    for (const key of ['q', 'state', 'behavior_rule']) {
+    for (const key of ['q', 'state', 'behavior_rule', 'sort']) {
         const value = params.get(key);
         if (value) {
             exportParams.set(key, value);

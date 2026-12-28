@@ -83,9 +83,11 @@
     </div>
   </div>
 
+  {% endif %}
+
   <!-- Quick Stats Cards -->
   <div class="row g-3 mb-4">
-    <div class="col-md-4">
+    <div class="col-sm-6 col-lg-3">
       <div class="card bg-primary text-white">
         <div class="card-body text-center">
           <i class="bi bi-link-45deg fs-2 mb-2"></i>
@@ -94,7 +96,7 @@
         </div>
       </div>
     </div>
-    <div class="col-md-4">
+    <div class="col-sm-6 col-lg-3">
       <div class="card bg-success text-white">
         <div class="card-body text-center">
           <i class="bi bi-mouse fs-2 mb-2"></i>
@@ -103,7 +105,16 @@
         </div>
       </div>
     </div>
-    <div class="col-md-4">
+    <div class="col-sm-6 col-lg-3">
+      <div class="card bg-primary text-white">
+        <div class="card-body text-center">
+          <i class="bi bi-people fs-2 mb-2" aria-hidden="true"></i>
+          <h4 class="mb-0">{{ unique_visitors }}</h4>
+          <small>Unique Visitors</small>
+        </div>
+      </div>
+    </div>
+    <div class="col-sm-6 col-lg-3">
       <div class="card bg-warning text-white">
         <div class="card-body text-center">
           <i class="bi bi-graph-up fs-2 mb-2"></i>
@@ -113,8 +124,6 @@
       </div>
     </div>
   </div>
-  {% endif %}
-
   <!-- Existing Smart Links -->
   <div class="card shadow-sm border-0">
     <div class="card-header bg-light">
@@ -131,7 +140,7 @@
     </div>
     <div class="card-body p-0">
       <form method="get" class="row g-2 p-3 align-items-end" action="{{ url_for('links.analytics_overview') }}">
-        <div class="col-md-4">
+        <div class="col-md-3">
           <label for="q" class="form-label">Search</label>
           <input id="q" name="q" class="form-control" value="{{ search }}" placeholder="Code or destination URL">
         </div>
@@ -156,6 +165,13 @@
           </select>
         </div>
         <div class="col-md-2">
+          <label for="sort" class="form-label">Sort by</label>
+          <select id="sort" name="sort" class="form-select">
+            <option value="newest" {% if sort == 'newest' %}selected{% endif %}>Newest</option>
+            <option value="clicks" {% if sort == 'clicks' %}selected{% endif %}>Most clicks</option>
+          </select>
+        </div>
+        <div class="col-md-1">
           <label for="per_page" class="form-label">Per page</label>
           <select id="per_page" name="per_page" class="form-select">
             {% for size in [10,25,50,100] %}
@@ -176,6 +192,7 @@
             <tr>
               <th>Sr. No.</th>
               <th>Code</th>
+              <th>Clicks</th>
               <th>Rule</th>
               <th>State</th>
               <th>Health</th>
@@ -193,6 +210,7 @@
               <td>
                 <code class="bg-light px-2 py-1 rounded">{{ link.code }}</code>
               </td>
+              <td>{{ link_stats[link.id].clicks }}</td>
               <td class="text-capitalize">
                 <span class="badge bg-secondary">{{ link.behavior_rule | replace('_', ' ') }}</span>
               </td>
@@ -344,7 +362,7 @@
           <ul class="pagination mb-0">
             <li class="page-item {% if page == 1 %}disabled{% endif %}">
               {% if page > 1 %}
-              <a class="page-link" href="{{ url_for('links.analytics_overview', q=search, state=state, behavior_rule=behavior_rule, per_page=per_page, page=page-1) }}">Previous</a>
+              <a class="page-link" href="{{ url_for('links.analytics_overview', q=search, state=state, behavior_rule=behavior_rule, sort=sort, per_page=per_page, page=page-1) }}">Previous</a>
               {% else %}
               <span class="page-link">Previous</span>
               {% endif %}
@@ -354,7 +372,7 @@
             </li>
             <li class="page-item {% if page == total_pages %}disabled{% endif %}">
               {% if page < total_pages %}
-              <a class="page-link" href="{{ url_for('links.analytics_overview', q=search, state=state, behavior_rule=behavior_rule, per_page=per_page, page=page+1) }}">Next</a>
+              <a class="page-link" href="{{ url_for('links.analytics_overview', q=search, state=state, behavior_rule=behavior_rule, sort=sort, per_page=per_page, page=page+1) }}">Next</a>
               {% else %}
               <span class="page-link">Next</span>
               {% endif %}
@@ -381,6 +399,18 @@
   </div>
 
   {% if total_links %}
+  <section class="card shadow-sm border-0 mt-4" aria-labelledby="daily-clicks-title">
+    <div class="card-body">
+      <h2 id="daily-clicks-title" class="h6 fw-bold">Daily clicks across your links</h2>
+      {% if chart_data.dailyClicks %}
+      <div style="height: 220px">
+        <canvas id="overviewDailyClicksChart" role="img" aria-label="Account clicks by active date in UTC"></canvas>
+      </div>
+      {% else %}
+      <p class="small text-muted mb-0">No retained clicks yet.</p>
+      {% endif %}
+    </div>
+  </section>
   <!-- Export Options -->
   <div class="card shadow-sm border-0 mt-4">
     <div class="card-body">
@@ -389,10 +419,10 @@
       </h6>
       <div class="row align-items-center">
         <div class="col-md-8">
-          <p class="small text-muted mb-2">Export your analytics data to Excel format for advanced analysis and
-            reporting.</p>
+          <p class="small text-muted mb-2">Download click counts for all links matching your filters.</p>
         </div>
         <div class="col-md-4 text-end">
+          <a class="btn btn-outline-primary" href="{{ url_for('links.export_analytics_overview_csv', q=search, state=state, behavior_rule=behavior_rule, sort=sort) }}">Export CSV</a>
           <button class="btn btn-primary btn-lg" onclick="exportToExcel()" id="exportExcelBtn">
             <i class="bi bi-file-earmark-excel me-2"></i>Export to Excel
           </button>

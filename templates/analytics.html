@@ -423,7 +423,7 @@
                 </a>
               </li>
               <li>
-                <a class="dropdown-item py-2 d-flex align-items-center gap-2" href="{{ url_for('links.export_csv', code_id=link.code) }}">
+                <a class="dropdown-item py-2 d-flex align-items-center gap-2" href="{{ url_for('links.export_csv', code_id=link.code, tz=request.args.get('tz'), **date_args) }}">
                   <i class="bi bi-file-earmark-spreadsheet text-muted"></i> Export CSV Data
                 </a>
               </li>
@@ -433,6 +433,33 @@
       </div>
 
       <!-- 2. Second Row: Smart Link Input & Action Buttons -->
+      <div class="border-top py-3 mb-3">
+        <h2 class="h6">Analytics date range (UTC)</h2>
+        <nav class="d-flex flex-wrap gap-2 mb-2" aria-label="Analytics date range">
+          <a class="btn btn-sm {{ 'btn-primary' if not date_args else 'btn-outline-secondary' }}"
+             {% if not date_args %}aria-current="page"{% endif %}
+             href="{{ url_for('links.analytics', code=link.code, tz=request.args.get('tz')) }}">All retained dates</a>
+          {% for preset in day_presets %}
+          <a class="btn btn-sm {{ 'btn-primary' if date_args.days == preset else 'btn-outline-primary' }}"
+             {% if date_args.days == preset %}aria-current="page"{% endif %}
+             href="{{ url_for('links.analytics', code=link.code, days=preset, tz=request.args.get('tz')) }}">Last {{ preset }} days</a>
+          {% endfor %}
+        </nav>
+        <form method="get" action="{{ url_for('links.analytics', code=link.code) }}" class="d-flex flex-wrap align-items-end gap-2">
+          {% if request.args.get('tz') %}<input type="hidden" name="tz" value="{{ request.args.get('tz') }}">{% endif %}
+          <div>
+            <label for="analytics-start" class="form-label small mb-1">Start date</label>
+            <input id="analytics-start" class="form-control form-control-sm" type="date" name="start" required value="{{ date_args.get('start', '') }}">
+          </div>
+          <div>
+            <label for="analytics-end" class="form-label small mb-1">End date</label>
+            <input id="analytics-end" class="form-control form-control-sm" type="date" name="end" required value="{{ date_args.get('end', '') }}">
+          </div>
+          <button type="submit" class="btn btn-sm btn-outline-primary">Apply dates</button>
+        </form>
+        {% if date_args.start %}<p class="small mt-2 mb-0">Showing {{ date_args.start }} through {{ date_args.end }} (UTC)</p>{% endif %}
+      </div>
+
       <div class="row g-3 align-items-end mb-4">
         <!-- Left: Smart Link Field + Copy Button -->
         <div class="col-lg-7 col-md-12">
@@ -1002,13 +1029,13 @@
               type="button"
               id="exportLinkAnalyticsCsvBtn"
               class="btn btn-outline-light btn-sm export-link-analytics-csv-btn"
-              data-export-url="{{ url_for('links.api_export_link_analytics_csv', code_or_id=link.code) }}"
+              data-export-url="{{ url_for('links.api_export_link_analytics_csv', code_or_id=link.code, **date_args) }}"
               data-export-code="{{ link.code }}"
               aria-label="Export click analytics CSV for {{ link.code }}"
             >
               <i class="bi bi-filetype-csv me-1" aria-hidden="true"></i>Export CSV
             </button>
-            <a href="{{ url_for('links.export_link_analytics_excel', code_id=link.code) }}"
+            <a href="{{ url_for('links.export_link_analytics_excel', code_id=link.code, **date_args) }}"
               class="btn btn-outline-light btn-sm">
               <svg width="14" height="14" fill="currentColor" class="me-1" viewBox="0 0 16 16">
                 <path

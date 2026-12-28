@@ -7,12 +7,16 @@ import vm from 'node:vm';
 const MAIN_JS_PATH = path.resolve(import.meta.dirname, '..', 'static', 'js', 'main.js');
 const MAIN_JS_SOURCE = fs.readFileSync(MAIN_JS_PATH, 'utf8');
 
-function runExport(analyticsData) {
+function runExport(analyticsData, renderCountry = false) {
   let domReady = null;
   const timeouts = [];
   const links = [];
   let blobText = '';
   let removed = false;
+  let countryRows = [];
+  const countryTable = {
+    replaceChildren(...rows) { countryRows = rows; },
+  };
 
   function Chart() {}
   Chart.defaults = { font: {} };
@@ -33,11 +37,17 @@ function runExport(analyticsData) {
       addEventListener: (event, cb) => {
         if (event === 'DOMContentLoaded') domReady = cb;
       },
-      getElementById: () => null,
+      getElementById: (id) => {
+        if (renderCountry && id === 'countryChart') return {};
+        if (renderCountry && id === 'countryTableBody') return countryTable;
+        return null;
+      },
       querySelectorAll: () => [],
-      createElement: () => {
+      createElement: (tag) => {
         const el = {
           attrs: {},
+          children: [],
+          appendChild(child) { this.children.push(child); },
           setAttribute(key, value) {
             this.attrs[key] = value;
           },
@@ -45,7 +55,7 @@ function runExport(analyticsData) {
             this.clicked = true;
           },
         };
-        links.push(el);
+        if (tag === 'a') links.push(el);
         return el;
       },
       body: {
@@ -67,8 +77,25 @@ function runExport(analyticsData) {
   vm.runInNewContext(MAIN_JS_SOURCE, sandbox);
   domReady();
   sandbox.window.exportToCSV();
-  return { blobText, link: links[0], removed, timeouts };
+  return { blobText, link: links[0], removed, timeouts, countryRows };
 }
+
+test('country table uses all unique visitors as its percentage denominator', () => {
+  // One visitor clicked twice and one of three visitors has no known country.
+  const { countryRows } = runExport({
+    totals: { total: 4, unique_visitors: 3 },
+    country: [{ country: 'India', count: 1 }, { country: 'Canada', count: 1 }],
+  }, true);
+  assert.deepEqual(countryRows.map(row => row.children[1].children[1].textContent),
+                   ['(33%)', '(33%)']);
+});
+
+test('country table renders an empty state for zero visits', () => {
+  const { countryRows } = runExport({
+    totals: { total: 0, unique_visitors: 0 }, country: [],
+  }, true);
+  assert.match(countryRows[0].children[0].textContent, /no data/i);
+});
 
 test('sanitizes formula prefixes across whitespace variants and lone control chars', () => {
   const { blobText } = runExport({

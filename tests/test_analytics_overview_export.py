@@ -1,6 +1,8 @@
 
-"""Regression tests for GET /analytics-overview/export-excel (#132)."""
+"""Regression tests for filtered analytics overview downloads."""
 
+import csv
+import io
 import os
 import sqlite3
 import tempfile
@@ -89,9 +91,44 @@ class AnalyticsOverviewExcelExportTests(unittest.TestCase):
             state["uid"] = uid
 
     def test_requires_authentication(self):
-        resp = self.client.get("/analytics-overview/export-excel")
-        self.assertEqual(resp.status_code, 302)
-        self.assertEqual(resp.location, "/login")
+        for kind in ("csv", "excel"):
+            with self.subTest(kind=kind):
+                resp = self.client.get("/analytics-overview/export-" + kind)
+                self.assertEqual(resp.status_code, 302)
+                self.assertEqual(resp.location, "/login")
+
+    def test_overview_csv_respects_filters_owner_and_retention(self):
+        self.authenticate(1)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.execute("INSERT INTO visits (link_id, session_id, ip_hash, ts) "
+                       "VALUES (4, 'foreign', 'foreign', '2026-01-06')")
+            db.commit()
+        with patch.object(database, "retention_cutoff", return_value="2026-01-05 12:00:00"):
+            for query, expected in (("q=alpha&state=Active&behavior_rule=standard", {"alpha": 1}),
+                                    ("state=Paused", {"beta-paused": 0}),
+                                    ("q=secret", {})):
+                with self.subTest(query=query):
+                    response = self.client.get("/analytics-overview/export-csv?" + query)
+                    self.assertEqual(response.status_code, 200)
+                    self.assertEqual(response.mimetype, "text/csv")
+                    rows = csv.DictReader(io.StringIO(response.data.decode("utf-8-sig")))
+                    self.assertIn("Code", rows.fieldnames)
+                    self.assertIn("Clicks", rows.fieldnames)
+                    self.assertEqual({r["Code"]: int(r["Clicks"]) for r in rows}, expected)
+
+    def test_overview_csv_exports_all_matching_pages_and_sanitizes_cells(self):
+        self.authenticate(1)
+        with closing(sqlite3.connect(self.db_path)) as db:
+            db.executemany("INSERT INTO links (user_id, code, primary_url, created_at) "
+                           "VALUES (1, ?, 'https://example.org', '2026-01-01')",
+                           [(f"extra-{i}",) for i in range(10)])
+            db.commit()
+        response = self.client.get("/analytics-overview/export-csv?sort=clicks&per_page=10&page=2")
+        self.assertEqual(response.status_code, 200)
+        rows = list(csv.DictReader(io.StringIO(response.data.decode("utf-8-sig"))))
+        self.assertEqual(len(rows), 13)
+        self.assertEqual((rows[0]["Code"], rows[0]["Clicks"]), ("alpha", "2"))
+        self.assertTrue(any(row["Code"].startswith("'=") for row in rows))
 
     def test_owner_isolation_and_click_aggregation_without_n_plus_one(self):
         self.authenticate(1)

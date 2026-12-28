@@ -18,13 +18,14 @@ from datetime import date, datetime, timedelta, timezone
 from collections import Counter
 from flask import Blueprint, current_app, render_template, request, redirect, url_for, flash, session, abort, g, Response, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.exceptions import BadRequest
 from werkzeug.utils import secure_filename
 from decorators import login_required, login_or_admin_required
 from database import query_db, execute_db, get_user_preferences, visit_retention_clause
 from config import ADMIN_SESSION_KEY, DATABASE, MEMBERSHIP_TIERS, RETURNING_WINDOW_HOURS, MULTI_CLICK_THRESHOLD, UPLOAD_FOLDER, ALLOWED_EXTENSIONS
 ALLOWED_BEHAVIOR_RULES = frozenset({"standard", "progression", "password_protected"})
 from utils import (
-    generate_code, utcnow, get_link_password_hash, ensure_session,
+    generate_code, utcnow, parse_visit_timestamp, get_link_password_hash, ensure_session,
     get_client_ip, hash_value, detect_region, detect_device,
     get_detailed_location, parse_browser, parse_os, get_isp_info,
     classify_behavior, detect_suspicious, decide_target, evaluate_state,
@@ -1903,6 +1904,42 @@ def _can_view_link_analytics(link):
     return bool(session.get(ADMIN_SESSION_KEY) or (user and link["user_id"] == user["id"]))
 
 
+ANALYTICS_DAY_PRESETS = ("7", "30", "90")
+
+
+def _apply_analytics_date_range(clause, params):
+    """Intersect retention with the requested UTC calendar dates."""
+    args = request.args
+    if any(len(args.getlist(key)) > 1 for key in ("days", "start", "end")):
+        raise BadRequest("Provide each date option once.")
+    if "days" in args:
+        if "start" in args or "end" in args:
+            raise BadRequest("Choose either a preset or a custom date range.")
+        if args["days"] not in ANALYTICS_DAY_PRESETS:
+            raise BadRequest("Choose a range of 7, 30, or 90 days.")
+        end = utcnow().date()
+        start = end - timedelta(days=int(args["days"]) - 1)
+    elif "start" in args or "end" in args:
+        try:
+            start = date.fromisoformat(args.get("start", ""))
+            end = date.fromisoformat(args.get("end", ""))
+        except ValueError:
+            raise BadRequest("Provide start and end as YYYY-MM-DD dates.") from None
+        if start.isoformat() != args["start"] or end.isoformat() != args["end"]:
+            raise BadRequest("Provide start and end as YYYY-MM-DD dates.")
+        if start > end:
+            raise BadRequest("Start date must be on or before end date.")
+    else:
+        return clause, params
+
+    try:
+        end_exclusive = end + timedelta(days=1)
+    except OverflowError:
+        raise BadRequest("End date is outside the supported range.") from None
+    # Both supported timestamp separators sort after the YYYY-MM-DD prefix.
+    return clause + " AND ts >= ? AND ts < ?", params + [start.isoformat(), end_exclusive.isoformat()]
+
+
 @links_bp.route("/links/<code>")
 @login_or_admin_required
 def analytics(code):
@@ -1919,26 +1956,7 @@ def analytics(code):
         retention_clause, retention_params = visit_retention_clause(
             link["user_id"]
         )
-        visit_clause = retention_clause
-        visit_params = retention_params.copy()
-
-        if "start" in request.args or "end" in request.args:
-            raw_start = request.args.get("start", "")
-            raw_end = request.args.get("end", "")
-            try:
-                start = date.fromisoformat(raw_start)
-                end = date.fromisoformat(raw_end)
-                end_exclusive = end + timedelta(days=1)
-            except (ValueError, OverflowError):
-                return "Provide start and end as YYYY-MM-DD dates.", 400
-
-            if start.isoformat() != raw_start or end.isoformat() != raw_end:
-                return "Provide start and end as YYYY-MM-DD dates.", 400
-            if start > end:
-                return "Start date must be on or before end date.", 400
-
-            visit_clause += " AND ts >= ? AND ts < ?"
-            visit_params.extend([start.isoformat(), end_exclusive.isoformat()])
+        visit_clause, visit_params = _apply_analytics_date_range(retention_clause, retention_params)
 
         if g.get("user"):
             track_user_activity(g.user["id"], "view_analytics", f"Viewed analytics for link: {code}")
@@ -2018,7 +2036,7 @@ def analytics(code):
         current_visitors = set()
         previous_visitors = set()
         for row in visits_raw:
-            timestamp = datetime.fromisoformat(row["ts"])
+            timestamp = parse_visit_timestamp(row["ts"])
             local_days.append(timestamp.weekday())
             local_hours.append(timestamp.hour)
             suspicious_count += row["is_suspicious"] == 1
@@ -2224,15 +2242,15 @@ def analytics(code):
         
         attention = attention_decay(visits_raw)
 
-        # Get country data explicitly for the Country Chart - using COUNT(*) for total clicks
+        # Use the same visitor identity as the detail summary.
         country_data_raw = query_db(
             """
-            SELECT country, COUNT(*) as count
+            SELECT country, COUNT(DISTINCT ip_hash) as count
             FROM visits
             WHERE link_id = ?{retention_clause}
-              AND country IS NOT NULL AND country != 'Unknown'
+              AND country IS NOT NULL AND country NOT IN ('', 'Unknown')
             GROUP BY country
-            ORDER BY count DESC
+            ORDER BY count DESC, country
             """.format(retention_clause=visit_clause),
             [link["id"]] + visit_params,
         )
@@ -2240,6 +2258,7 @@ def analytics(code):
         country_data = [{'country': row['country'], 'count': row['count']} for row in country_data_raw]
 
         analytics_payload = {
+            "totals": {"total": total_visits, "unique_visitors": unique_visitors},
             "intent": {
                 "curious": curious_count,
                 "interested": interested_count,
@@ -2274,12 +2293,12 @@ def analytics(code):
                 'country': visit.get('country', 'Unknown'),
                 'city': visit.get('city', 'Unknown'),
                 'region': visit.get('region', 'Unknown'),
-                'browser': visit.get('browser', 'Unknown'),
+                'browser': visit.get('browser') or 'Unknown',
                 'os': visit.get('os', 'Unknown'),
                 'device': visit.get('device', 'Unknown'),
                 'user_agent': visit.get('user_agent', 'Unknown'),
                 'referrer': visit.get('referrer', 'no referrer'),
-                'isp': visit.get('isp', 'Unknown'),
+                'isp': visit.get('isp') or 'Unknown',
                 'hostname': visit.get('hostname', 'Unknown'),
                 'org': visit.get('org', 'Unknown'),
                 'timezone': visit.get('timezone', 'Unknown'),
@@ -2292,6 +2311,8 @@ def analytics(code):
 
         return render_template(
             "analytics.html",
+            day_presets=ANALYTICS_DAY_PRESETS,
+            date_args={k: request.args[k] for k in ("days", "start", "end") if k in request.args},
             link=link,
             visits=recalculated_visits,
             totals=totals,
@@ -2310,6 +2331,8 @@ def analytics(code):
             is_admin=is_admin,
             security_profile=security_profile,
         )
+    except BadRequest:
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()
@@ -2390,6 +2413,33 @@ def check_link_health(link_id):
     return redirect(url_for("links.analytics_overview"))
 
 
+def _overview_sort():
+    return "clicks" if request.args.get("sort") == "clicks" else "newest"
+
+
+def _overview_links(where, params, retention, sort, *, limit=None, offset=0):
+    """Fetch matching links with retained click counts, optionally paginated."""
+    retention_clause, retention_params = retention
+    order = "clicks DESC, " if sort == "clicks" else ""
+    sql = f"""
+        SELECT l.id, l.code, l.primary_url, l.returning_url, l.cta_url,
+               l.behavior_rule, l.state, l.created_at, l.preview_title,
+               l.preview_description, l.preview_image, l.behavior_rule_id,
+               l.expires_at, l.auto_disabled, l.max_clicks,
+               l.health_status, l.last_http_status, l.last_health_check_at,
+               COALESCE(l.manually_paused, 0) AS manually_paused,
+               (SELECT COUNT(*) FROM visits v
+                WHERE v.link_id = l.id{retention_clause}) AS clicks
+        FROM links l WHERE {where}
+        ORDER BY {order}l.created_at DESC, l.id DESC
+    """
+    bindings = retention_params + params
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        bindings.extend([limit, offset])
+    return query_db(sql, bindings)
+
+
 @links_bp.route("/analytics-overview")
 @login_required
 def analytics_overview():
@@ -2407,24 +2457,16 @@ def analytics_overview():
     page = max(1, request.args.get("page", 1, type=int))
     states = OVERVIEW_FILTER_STATES
     rules = OVERVIEW_FILTER_RULES
-    where, params = _build_overview_link_filters(user_id, search, state, behavior_rule)
+    sort = _overview_sort()
+    where, params = _build_overview_link_filters(user_id, search, state, behavior_rule, table_alias="l")
+    retention = visit_retention_clause(user_id, column="v.ts")
     filtered_count = query_db(
-        "SELECT COUNT(*) AS count FROM links WHERE " + where, params, one=True
+        "SELECT COUNT(*) AS count FROM links l WHERE " + where, params, one=True
     )["count"]
     total_pages = max(1, (filtered_count + per_page - 1) // per_page)
     page = min(page, total_pages)
     offset = (page - 1) * per_page
-    links = query_db(
-        """SELECT id, code, primary_url, returning_url, cta_url,
-                  behavior_rule, state, created_at, preview_title,
-                  preview_description, preview_image, behavior_rule_id,
-                  expires_at, auto_disabled, max_clicks,
-                  health_status, last_http_status, last_health_check_at,
-                  COALESCE(manually_paused, 0) AS manually_paused
-           FROM links WHERE """
-        + where + " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-        params + [per_page, offset],
-    )
+    links = _overview_links(where, params, retention, sort, limit=per_page, offset=offset)
 
     # Get link status distribution for chart
     link_stats = query_db(
@@ -2438,38 +2480,31 @@ def analytics_overview():
     )
     
     # Account totals remain independent of pagination and filters.
-    retention_clause, retention_params = visit_retention_clause(
-        user_id, column="v.ts"
+    retention_clause, retention_params = retention
+    account_visits = (
+        " FROM visits v JOIN links l ON v.link_id = l.id "
+        "WHERE l.user_id = ?" + retention_clause
     )
+    account_params = [user_id] + retention_params
     totals = query_db(
-        """
-        SELECT COUNT(*) AS clicks, COUNT(DISTINCT v.session_id) AS visitors
-        FROM visits v
-        JOIN links l ON v.link_id = l.id
-        WHERE l.user_id = ?
-        """ + retention_clause,
-        [user_id] + retention_params,
+        "SELECT COUNT(*) AS clicks, COUNT(DISTINCT v.session_id) AS visitors" + account_visits,
+        account_params,
         one=True,
     )
     total_clicks = totals["clicks"]
     unique_visitors = totals["visitors"]
 
-    link_click_stats = {link["id"]: {"clicks": 0} for link in links}
-    if links:
-        placeholders = ", ".join("?" for _ in links)
-        plain_clause, plain_params = visit_retention_clause(user_id)
-        counts = query_db(
-            "SELECT link_id, COUNT(*) AS clicks FROM visits "
-            f"WHERE link_id IN ({placeholders})" + plain_clause
-            + " GROUP BY link_id",
-            list(link_click_stats) + plain_params,
-        )
-        for row in counts:
-            link_click_stats[row["link_id"]]["clicks"] = row["clicks"]
+    link_click_stats = {link["id"]: {"clicks": link["clicks"]} for link in links}
+    daily = query_db(
+        "SELECT substr(v.ts, 1, 10) AS date, COUNT(*) AS count" + account_visits
+        + " GROUP BY date ORDER BY date",
+        account_params,
+    )
 
     # Prepare chart data
     chart_data = {
-        "linkStats": [{"state": row["state"], "count": row["count"]} for row in link_stats]
+        "linkStats": [{"state": row["state"], "count": row["count"]} for row in link_stats],
+        "dailyClicks": [dict(row) for row in daily],
     }
     
     # Track analytics overview view
@@ -2486,7 +2521,7 @@ def analytics_overview():
         status_counts={row['state']: row['count'] for row in link_stats},
         filtered_count=filtered_count, page=page, per_page=per_page,
         total_pages=total_pages, offset=offset, search=search,
-        state=state, behavior_rule=behavior_rule, states=states, rules=rules,
+        state=state, behavior_rule=behavior_rule, states=states, rules=rules, sort=sort,
     )
 
 @links_bp.route("/links/<code_id>/csv")
@@ -2505,7 +2540,9 @@ def export_csv(code_id):
     if not link or not _can_view_link_analytics(link):
         return "Link not found", 404
 
-    retention_clause, retention_params = visit_retention_clause(link["user_id"])
+    retention_clause, retention_params = _apply_analytics_date_range(
+        *visit_retention_clause(link["user_id"])
+    )
 
     # Reuse aggregation logic (simplified for export)
     # Note: In a production app, we would refactor this common logic into helper functions.
@@ -2600,11 +2637,7 @@ def export_csv(code_id):
     bucketed_hours = []
     for row in hourly_raw:
         try:
-            ts_str = row["ts"]
-            if isinstance(ts_str, str) and ts_str.endswith("Z"):
-                ts_str = ts_str[:-1] + "+00:00"
-            dt = datetime.fromisoformat(ts_str)
-            dt_utc = dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+            dt_utc = parse_visit_timestamp(row["ts"]).replace(tzinfo=timezone.utc)
             if use_visitor_tz:
                 tz_name = row["timezone"] or "UTC"
                 try:
@@ -2744,7 +2777,12 @@ def api_export_link_analytics_csv(code_or_id):
     if not is_admin and link["user_id"] != actor_user_id:
         return jsonify({"error": "Forbidden"}), 403
 
-    retention_clause, retention_params = visit_retention_clause(link["user_id"])
+    try:
+        retention_clause, retention_params = _apply_analytics_date_range(
+            *visit_retention_clause(link["user_id"])
+        )
+    except BadRequest as exc:
+        return jsonify({"error": exc.description}), 400
     visits = query_db(
         """
         SELECT ts, referrer, user_agent, browser, os, country
@@ -2810,8 +2848,8 @@ def export_link_analytics_excel(code_id):
         if not link or not _can_view_link_analytics(link):
             return "Link not found", 404
 
-        retention_clause, retention_params = visit_retention_clause(
-            link["user_id"]
+        retention_clause, retention_params = _apply_analytics_date_range(
+            *visit_retention_clause(link["user_id"])
         )
 
         # Use the same unique visitor logic as the analytics route
@@ -2904,10 +2942,44 @@ def export_link_analytics_excel(code_id):
                 "Content-Type": "application/vnd.ms-excel; charset=utf-8"
             }
         )
+    except BadRequest:
+        raise
     except Exception as e:
         import traceback
         traceback.print_exc()
         return f"Export Error: {html.escape(str(e), quote=True)}", 500
+
+
+def _overview_export_links():
+    """Use the same filters and ordering as the table across all pages."""
+    user_id = g.user["id"]
+    where, params = _build_overview_link_filters(
+        user_id, request.args.get("q", "").strip(), request.args.get("state", "").strip(),
+        request.args.get("behavior_rule", "").strip(), table_alias="l",
+    )
+    return _overview_links(where, params, visit_retention_clause(user_id, column="v.ts"), _overview_sort())
+
+
+@links_bp.route("/analytics-overview/export-csv")
+@login_required
+def export_analytics_overview_csv():
+    """Download one row per matching link, including links with zero retained visits."""
+    from admin_panel import track_user_activity
+
+    links = _overview_export_links()
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["Code", "Rule", "State", "Clicks", "Primary URL", "Returning URL", "CTA URL", "Created At"])
+    for link in links:
+        state = PAUSED_STATE if link["manually_paused"] else link["state"]
+        writer.writerow(_format_csv_cell(value) for value in (
+            link["code"], link["behavior_rule"], state, link["clicks"], link["primary_url"],
+            link["returning_url"], link["cta_url"], link["created_at"],
+        ))
+    track_user_activity(g.user["id"], "export_analytics", f"Exported analytics overview (CSV) with {len(links)} links")
+    return Response(output.getvalue(), mimetype="text/csv", headers={
+        "Content-Disposition": "attachment; filename=analytics_overview.csv",
+    })
 
 
 @links_bp.route("/analytics-overview/export-excel")
@@ -2917,45 +2989,13 @@ def export_analytics_overview_excel():
     from admin_panel import track_user_activity
 
     user_id = g.user["id"]
-    search = request.args.get("q", "").strip()
-    state = request.args.get("state", "").strip()
-    behavior_rule = request.args.get("behavior_rule", "").strip()
-
-    where, params = _build_overview_link_filters(user_id, search, state, behavior_rule)
-    links = query_db(
-        """SELECT id, code, primary_url, returning_url, cta_url,
-                  behavior_rule, state, created_at,
-                  COALESCE(manually_paused, 0) AS manually_paused
-           FROM links WHERE """
-        + where
-        + " ORDER BY created_at DESC, id DESC",
-        params,
-    )
-
-    clicks_by_link = {link["id"]: 0 for link in links}
-    if links:
-        joined_where, joined_params = _build_overview_link_filters(
-            user_id, search, state, behavior_rule, table_alias="l"
-        )
-        retention_clause, retention_params = visit_retention_clause(
-            user_id, column="v.ts"
-        )
-        click_rows = query_db(
-            "SELECT v.link_id, COUNT(*) AS clicks "
-            "FROM visits v JOIN links l ON v.link_id = l.id "
-            f"WHERE {joined_where}{retention_clause} "
-            "GROUP BY v.link_id",
-            joined_params + retention_params,
-        )
-        for row in click_rows:
-            if row["link_id"] in clicks_by_link:
-                clicks_by_link[row["link_id"]] = row["clicks"]
+    links = _overview_export_links()
 
     generated_at = utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
     rows_html = []
     for index, link in enumerate(links, 1):
         display_state = PAUSED_STATE if link["manually_paused"] else link["state"]
-        click_count = clicks_by_link.get(link["id"], 0)
+        click_count = link["clicks"]
         rows_html.append(
             f"""
                 <tr>
