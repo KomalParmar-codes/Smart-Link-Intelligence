@@ -14,7 +14,7 @@ import io
 import secrets
 import time
 from urllib.parse import urlparse
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from collections import Counter
 from flask import Blueprint, current_app, render_template, request, redirect, url_for, flash, session, abort, g, Response, jsonify
 from werkzeug.security import generate_password_hash, check_password_hash
@@ -1919,6 +1919,26 @@ def analytics(code):
         retention_clause, retention_params = visit_retention_clause(
             link["user_id"]
         )
+        visit_clause = retention_clause
+        visit_params = retention_params.copy()
+
+        if "start" in request.args or "end" in request.args:
+            raw_start = request.args.get("start", "")
+            raw_end = request.args.get("end", "")
+            try:
+                start = date.fromisoformat(raw_start)
+                end = date.fromisoformat(raw_end)
+                end_exclusive = end + timedelta(days=1)
+            except (ValueError, OverflowError):
+                return "Provide start and end as YYYY-MM-DD dates.", 400
+
+            if start.isoformat() != raw_start or end.isoformat() != raw_end:
+                return "Provide start and end as YYYY-MM-DD dates.", 400
+            if start > end:
+                return "Start date must be on or before end date.", 400
+
+            visit_clause += " AND ts >= ? AND ts < ?"
+            visit_params.extend([start.isoformat(), end_exclusive.isoformat()])
 
         if g.get("user"):
             track_user_activity(g.user["id"], "view_analytics", f"Viewed analytics for link: {code}")
@@ -1961,8 +1981,8 @@ def analytics(code):
             WHERE link_id = ?{retention_clause}
             ORDER BY ts DESC
             LIMIT 200
-            """.format(retention_clause=retention_clause),
-            [link["id"]] + retention_params,
+            """.format(retention_clause=visit_clause),
+            [link["id"]] + visit_params,
         )
 
         # Recalculate behavior classifications with custom rules
@@ -1982,8 +2002,8 @@ def analytics(code):
         # counters for the displayed rows, including their older visits.
         visits_raw = query_db(
             "SELECT ts, session_id, ip_hash, is_suspicious FROM visits "
-            "WHERE link_id = ?" + retention_clause + " ORDER BY ts ASC",
-            [link["id"]] + retention_params,
+            "WHERE link_id = ?" + visit_clause + " ORDER BY ts ASC",
+            [link["id"]] + visit_params,
         )
         displayed = {visit["session_id"] for visit in visits}
         session_counts = Counter()
@@ -2044,8 +2064,8 @@ def analytics(code):
             FROM visits
             WHERE link_id = ?{retention_clause}
             GROUP BY ip_hash
-            """.format(retention_clause=retention_clause),
-            [returning_window_hours if behavior_rule else RETURNING_WINDOW_HOURS, link["id"]] + retention_params
+            """.format(retention_clause=visit_clause),
+            [returning_window_hours if behavior_rule else RETURNING_WINDOW_HOURS, link["id"]] + visit_params
         )
 
         curious_users = 0
@@ -2114,8 +2134,8 @@ def analytics(code):
               AND (country IS NOT NULL OR region IS NOT NULL)
             GROUP BY location
             ORDER BY count DESC
-            """.format(retention_clause=retention_clause),
-            [link["id"]] + retention_params,
+            """.format(retention_clause=visit_clause),
+            [link["id"]] + visit_params,
         )
         
         # Group countries into continents
@@ -2142,8 +2162,8 @@ def analytics(code):
             GROUP BY city, country
             ORDER BY count DESC
             LIMIT 20
-            """.format(retention_clause=retention_clause),
-            [link["id"]] + retention_params
+            """.format(retention_clause=visit_clause),
+            [link["id"]] + visit_params
         )
 
         # Get ISP distribution - using COUNT(*) for total clicks
@@ -2153,8 +2173,8 @@ def analytics(code):
             FROM visits
             WHERE link_id = ?{retention_clause}
             GROUP BY isp
-            """.format(retention_clause=retention_clause),
-            [link["id"]] + retention_params
+            """.format(retention_clause=visit_clause),
+            [link["id"]] + visit_params
         )
         
         normalized_isp_counts = {}
@@ -2176,8 +2196,8 @@ def analytics(code):
             FROM visits
             WHERE link_id = ?{retention_clause} AND device IS NOT NULL
             GROUP BY device
-            """.format(retention_clause=retention_clause),
-            [link["id"]] + retention_params,
+            """.format(retention_clause=visit_clause),
+            [link["id"]] + visit_params,
         )
 
 
@@ -2213,14 +2233,13 @@ def analytics(code):
               AND country IS NOT NULL AND country != 'Unknown'
             GROUP BY country
             ORDER BY count DESC
-            """.format(retention_clause=retention_clause),
-            [link["id"]] + retention_params,
+            """.format(retention_clause=visit_clause),
+            [link["id"]] + visit_params,
         )
         # Create a simple list of dicts {country: "USA", count: 10}
         country_data = [{'country': row['country'], 'count': row['count']} for row in country_data_raw]
 
         analytics_payload = {
-            "debug_version": "v1.0.1_country_added",
             "intent": {
                 "curious": curious_count,
                 "interested": interested_count,
