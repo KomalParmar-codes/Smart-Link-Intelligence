@@ -67,10 +67,10 @@ class AnalyticsQueries(unittest.TestCase):
         return result, len(statements)
 
     def test_custom_date_range_includes_the_entire_end_date(self):
-        self.visit("before", "2025-01-01T12:00:00")
+        self.visit("before", "2025-01-01T12:00:00", flag=1)
         self.visit("inside", "2025-01-02T09:00:00")
         self.visit("inside", "2025-01-03T23:59:59")
-        self.visit("after", "2025-01-04T00:00:00")
+        self.visit("after", "2025-01-04T00:00:00", flag=1)
 
         data, _ = self.render("/links/code1?start=2025-01-02&end=2025-01-03")
 
@@ -80,6 +80,8 @@ class AnalyticsQueries(unittest.TestCase):
         self.assertEqual(data["hourly_data"][23]["count"], 1)
         self.assertEqual(sum(day["count"] for day in data["daily_data"]), 2)
         self.assertEqual(data["device_data"][0]["count"], 2)
+        self.assertEqual(data["trust"], 70)
+        self.assertEqual(data["analytics_payload"]["country"], [{"country": "India", "count": 1}])
 
     def test_custom_range_applies_before_display_limit(self):
         self.visit("at-start", "2025-01-02 00:00:00")

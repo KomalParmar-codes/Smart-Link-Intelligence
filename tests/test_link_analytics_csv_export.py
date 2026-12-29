@@ -101,16 +101,15 @@ class LinkClickAnalyticsCsvExportTests(unittest.TestCase):
         browser="Chrome (120.0)",
         os_name="Windows 10/11",
         country="United States",
-        isp=None,
     ):
         conn = self._conn()
         conn.execute(
             """
             INSERT INTO visits (
-                link_id, session_id, ip_hash, ts, referrer, user_agent, browser, os, country, isp
-            ) VALUES (?, 'sess-1', 'hash-1', ?, ?, ?, ?, ?, ?, ?)
+                link_id, session_id, ip_hash, ts, referrer, user_agent, browser, os, country
+            ) VALUES (?, 'sess-1', 'hash-1', ?, ?, ?, ?, ?, ?)
             """,
-            (link_id, ts, referrer, user_agent, browser, os_name, country, isp),
+            (link_id, ts, referrer, user_agent, browser, os_name, country),
         )
         conn.commit()
         conn.close()
@@ -139,11 +138,12 @@ class LinkClickAnalyticsCsvExportTests(unittest.TestCase):
         link_id = self._add_link(self.alice, "window")
         for day in ("2025-01-01", "2025-01-02T00:00:00", "2025-01-03T23:59:59",
                     "2025-01-04T00:00:00", "2024-11-10"):
-            self._add_visit(link_id, ts=day, isp="Example ISP")
+            self._add_visit(link_id, ts=day, browser=None)
         self._login(self.alice)
         cases = (
             ({}, 0, 5),
             ({"start": "2025-01-02", "end": "2025-01-03"}, 0, 2),
+            ({"start": "2024-10-01", "end": "2024-10-31"}, 0, 0),
             ({"days": "7"}, 0, 4),
             ({"days": "30"}, 0, 4),
             ({"days": "90"}, 0, 5),
@@ -168,7 +168,7 @@ class LinkClickAnalyticsCsvExportTests(unittest.TestCase):
                 with self.subTest(format="detail"):
                     self.assertEqual(detail.status_code, 200)
                     self.assertEqual(totals["total"], expected)
-                    self.assertEqual(totals["unique_visitors"], 1)
+                    self.assertEqual(totals["unique_visitors"], 1 if expected else 0)
 
                 summary = self.client.get("/links/window/csv", query_string=dict(args, tz="visitor"))
                 with self.subTest(format="summary CSV"):
@@ -188,6 +188,22 @@ class LinkClickAnalyticsCsvExportTests(unittest.TestCase):
                     self.assertEqual(excel.status_code, 200)
                     self.assertIn("application/vnd.ms-excel", excel.content_type)
                     self.assertIn(f"Total Records: {expected}</p>", excel.get_data(as_text=True))
+
+    def test_overview_renders_retained_clicks_and_unique_visitors(self):
+        link_id = self._add_link(self.alice, "window")
+        self._add_visit(link_id, ts="2025-01-01T12:00:00")
+        self._add_visit(link_id, ts="2025-01-03T12:00:00")
+        self._add_visit(link_id, ts="2025-01-03T13:00:00")
+        self._login(self.alice)
+        with patch.object(database, "retention_cutoff", return_value="2025-01-02 00:00:00"):
+            response = self.client.get("/analytics-overview?sort=clicks")
+        self.assertEqual(response.status_code, 200)
+        html = response.get_data(as_text=True)
+        self.assertRegex(html, r">1</h4>\s*<small>Unique Visitors</small>")
+        self.assertIn("<th>Clicks</th>", html)
+        self.assertRegex(html, r">window</code>\s*</td>\s*<td>2</td>")
+        self.assertIn('id="overviewDailyClicksChart"', html)
+        self.assertIn('/analytics-overview/export-csv', html)
 
     def test_detail_download_links_keep_the_selected_range_and_csv_timezone(self):
         self._add_link(self.alice, "window")

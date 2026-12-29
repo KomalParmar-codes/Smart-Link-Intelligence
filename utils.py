@@ -701,13 +701,17 @@ def evaluate_state(link_id: int, now: datetime, rules: dict = None) -> str:
     return "Active"
 
 
-def trust_score(link_id: int, cutoff=None) -> int:
+def trust_score(link_id: int, cutoff=None, *, visit_filter=None) -> int:
     """Calculate trust score for a link, optionally within retention."""
     clause = ""
     params = [link_id]
     if cutoff is not None:
         clause = " AND substr(replace(ts, 'T', ' '), 1, 19) >= ?"
         params.append(cutoff)
+    if visit_filter is not None:
+        visit_clause, visit_params = visit_filter
+        clause += visit_clause
+        params.extend(visit_params)
     metrics = query_db(
         """
         SELECT

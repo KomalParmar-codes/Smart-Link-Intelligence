@@ -216,7 +216,6 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
 
-    // Check if we're on the analytics page
     const clicksCanvas = document.getElementById('overviewDailyClicksChart');
     if (clicksCanvas && window.dashboardData) {
         const daily = window.dashboardData.dailyClicks;
@@ -238,6 +237,7 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
+    // Check if we're on the analytics page
     if (!window.analyticsData) {
         if (document.getElementById('attentionDecayChart')) {
             console.error('Analytics data missing! window.analyticsData is undefined.');
